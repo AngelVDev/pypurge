@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+from pypurge.models import Artifact, ArtifactKind
+
 
 def format_size(size_bytes: int) -> str:
     """Format bytes into a human-readable string (e.g. '1.5 GB')."""
@@ -69,22 +71,41 @@ def _build_system_prefixes() -> set[str]:
     return _SYSTEM_PREFIXES
 
 
-def is_safe_to_delete(venv_path: Path) -> tuple[bool, str]:
-    """Check whether a venv is safe to delete. Returns (safe, reason)."""
-    real = os.path.normcase(os.path.realpath(venv_path))
-
-    # Don't delete running interpreter's venv
-    current_prefix = os.path.normcase(os.path.realpath(sys.prefix))
-    if real == current_prefix:
-        return False, "This is the currently active Python environment"
-
-    # Don't delete system directories
+def _is_in_system_dir(path: Path) -> tuple[bool, str]:
+    real = os.path.normcase(os.path.realpath(path))
     for sp in _build_system_prefixes():
-        if real == sp or real.startswith(sp + os.sep):
+        sp_norm = os.path.normcase(sp)
+        if real == sp_norm or real.startswith(sp_norm + os.sep):
+            return True, sp
+    return False, ""
+
+
+def is_safe_to_delete(artifact: Artifact) -> tuple[bool, str]:
+    """Check whether an artifact is safe to delete. Returns (safe, reason)."""
+    path = artifact.path
+    real = os.path.normcase(os.path.realpath(path))
+
+    if artifact.kind == ArtifactKind.VENV:
+        # Don't delete running interpreter's venv
+        current_prefix = os.path.normcase(os.path.realpath(sys.prefix))
+        if real == current_prefix:
+            return False, "This is the currently active Python environment"
+
+        in_system, sp = _is_in_system_dir(path)
+        if in_system:
             return False, f"Path is inside system directory: {sp}"
 
-    # Must contain pyvenv.cfg to be a venv
-    if not (venv_path / "pyvenv.cfg").exists():
-        return False, "Not a valid venv (no pyvenv.cfg)"
+        if not (path / "pyvenv.cfg").exists():
+            return False, "Not a valid venv (no pyvenv.cfg)"
+
+        return True, ""
+
+    # Non-venv artifacts: only system-dir guard.
+    in_system, sp = _is_in_system_dir(path)
+    if in_system:
+        return False, f"Path is inside system directory: {sp}"
+
+    if not path.exists():
+        return False, "Path no longer exists"
 
     return True, ""

@@ -12,8 +12,13 @@ from textual.reactive import reactive
 from textual.widgets import DataTable, Footer, Label
 from textual.widgets._data_table import RowKey
 
-from pypurge.models import VenvInfo
-from pypurge.scanner import DEFAULT_EXCLUDES, delete_venv, scan_for_venvs
+from pypurge.models import Artifact, ArtifactKind
+from pypurge.scanner import (
+    DEFAULT_EXCLUDES,
+    delete_artifact,
+    scan_for_artifacts,
+    scan_global_caches,
+)
 from pypurge.utils import format_size, is_safe_to_delete
 
 MARK_SELECTED = "[X]"
@@ -23,7 +28,7 @@ MARK_EMPTY = ""
 class StatsBar(Horizontal):
     """Top bar showing scan statistics."""
 
-    venvs_found = reactive(0)
+    items_found = reactive(0)
     total_size = reactive(0)
     space_freed = reactive(0)
     selected_count = reactive(0)
@@ -49,7 +54,7 @@ class StatsBar(Horizontal):
         yield Label(id="freed-label")
         yield Label(id="scan-status")
 
-    def watch_venvs_found(self, value: int) -> None:
+    def watch_items_found(self, value: int) -> None:
         self.query_one("#found-label", Label).update(f"Found: {value}")
 
     def watch_total_size(self, value: int) -> None:
@@ -77,11 +82,11 @@ class StatsBar(Horizontal):
         self.query_one("#scan-status", Label).update(status)
 
 
-class VenvFound(Message):
-    """Posted when the scanner finds a new venv."""
+class ArtifactFound(Message):
+    """Posted when the scanner finds a new artifact."""
 
-    def __init__(self, venv: VenvInfo) -> None:
-        self.venv = venv
+    def __init__(self, artifact: Artifact) -> None:
+        self.artifact = artifact
         super().__init__()
 
 
@@ -90,11 +95,13 @@ class ScanComplete(Message):
 
 
 class DeleteDone(Message):
-    """Posted when a single venv deletion finishes."""
+    """Posted when a single artifact deletion finishes."""
 
-    def __init__(self, row_key: RowKey, venv: VenvInfo, success: bool, error: str) -> None:
+    def __init__(
+        self, row_key: RowKey, artifact: Artifact, success: bool, error: str
+    ) -> None:
         self.row_key = row_key
-        self.venv = venv
+        self.artifact = artifact
         self.success = success
         self.error = error
         super().__init__()
@@ -113,7 +120,7 @@ class SortMode:
 
 
 class PypurgeApp(App):
-    """TUI application for finding and deleting Python virtual environments."""
+    """TUI application for finding and deleting Python artifacts."""
 
     TITLE = "pypurge"
     CSS = """
@@ -138,16 +145,20 @@ class PypurgeApp(App):
     def __init__(
         self,
         scan_directory: Path,
+        kinds: frozenset[ArtifactKind] | None = None,
         exclude: frozenset[str] = DEFAULT_EXCLUDES,
         sort: str = SortMode.SIZE,
         dry_run: bool = False,
+        include_globals: bool = True,
     ):
         super().__init__()
         self.scan_directory = scan_directory
+        self.kinds = kinds if kinds is not None else frozenset(ArtifactKind)
         self.exclude = exclude
         self.sort_mode = sort
         self.dry_run = dry_run
-        self._venvs: dict[RowKey, VenvInfo] = {}
+        self.include_globals = include_globals
+        self._artifacts: dict[RowKey, Artifact] = {}
         self._selected: set[RowKey] = set()
         self._deleting = False
 
@@ -158,21 +169,27 @@ class PypurgeApp(App):
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        table.add_columns("Path", "Size", "Python", "Last Modified", "Status")
+        table.add_columns("Type", "Path", "Size", "Python", "Last Modified", "Status")
         self._start_scan()
 
     def _start_scan(self) -> None:
-        self._venvs.clear()
+        self._artifacts.clear()
         self._selected.clear()
         self._deleting = False
         table = self.query_one(DataTable)
         table.clear()
         stats = self.query_one(StatsBar)
-        stats.venvs_found = 0
+        stats.items_found = 0
         stats.total_size = 0
         stats.selected_count = 0
         stats.selected_size = 0
         stats.scanning = True
+
+        # Add globals first (fast, synchronous)
+        if self.include_globals:
+            for artifact in scan_global_caches(self.kinds):
+                self._add_artifact_row(artifact)
+
         self._run_scanner()
 
     @work(thread=True)
@@ -180,32 +197,37 @@ class PypurgeApp(App):
         import asyncio
 
         async def _scan():
-            async for venv in scan_for_venvs(self.scan_directory, self.exclude):
-                self.post_message(VenvFound(venv))
+            async for artifact in scan_for_artifacts(
+                self.scan_directory, self.kinds, self.exclude
+            ):
+                self.post_message(ArtifactFound(artifact))
             self.post_message(ScanComplete())
 
         asyncio.run(_scan())
 
-    def on_venv_found(self, message: VenvFound) -> None:
-        venv = message.venv
+    def _add_artifact_row(self, artifact: Artifact) -> None:
         table = self.query_one(DataTable)
         stats = self.query_one(StatsBar)
 
         try:
-            display_path = str(venv.path.relative_to(self.scan_directory))
+            display_path = str(artifact.path.relative_to(self.scan_directory))
         except ValueError:
-            display_path = str(venv.path)
+            display_path = str(artifact.path)
 
         row_key = table.add_row(
+            artifact.kind.value,
             display_path,
-            format_size(venv.size_bytes),
-            venv.python_version,
-            _format_date(venv.last_modified),
+            format_size(artifact.size_bytes),
+            artifact.python_version,
+            _format_date(artifact.last_modified),
             MARK_EMPTY,
         )
-        self._venvs[row_key] = venv
-        stats.venvs_found += 1
-        stats.total_size += venv.size_bytes
+        self._artifacts[row_key] = artifact
+        stats.items_found += 1
+        stats.total_size += artifact.size_bytes
+
+    def on_artifact_found(self, message: ArtifactFound) -> None:
+        self._add_artifact_row(message.artifact)
 
     def on_scan_complete(self, _message: ScanComplete) -> None:
         stats = self.query_one(StatsBar)
@@ -237,27 +259,27 @@ class PypurgeApp(App):
 
         cursor_row = table.cursor_row
         row_key = table.ordered_rows[cursor_row].key
-        venv = self._venvs.get(row_key)
-        if not venv:
+        artifact = self._artifacts.get(row_key)
+        if not artifact:
             return
 
         stats = self.query_one(StatsBar)
-        status_col = list(table.columns)[4]
+        status_col = list(table.columns)[5]
 
         if row_key in self._selected:
             self._selected.discard(row_key)
             table.update_cell(row_key, status_col, MARK_EMPTY)
             stats.selected_count -= 1
-            stats.selected_size -= venv.size_bytes
+            stats.selected_size -= artifact.size_bytes
         else:
-            safe, reason = is_safe_to_delete(venv.path)
+            safe, reason = is_safe_to_delete(artifact)
             if not safe:
                 table.update_cell(row_key, status_col, f"Blocked: {reason}")
                 return
             self._selected.add(row_key)
             table.update_cell(row_key, status_col, MARK_SELECTED)
             stats.selected_count += 1
-            stats.selected_size += venv.size_bytes
+            stats.selected_size += artifact.size_bytes
 
         # Move cursor down after toggling
         if cursor_row < table.row_count - 1:
@@ -272,31 +294,31 @@ class PypurgeApp(App):
         # Snapshot the set so we don't mutate while iterating
         to_delete = set(self._selected)
         for row_key in to_delete:
-            venv = self._venvs.get(row_key)
-            if venv:
+            artifact = self._artifacts.get(row_key)
+            if artifact:
                 self._update_row_status(row_key, "Deleting...")
-                self._do_delete(row_key, venv)
+                self._do_delete(row_key, artifact)
 
     def _update_row_status(self, row_key: RowKey, text: str) -> None:
         table = self.query_one(DataTable)
-        status_col = list(table.columns)[4]
+        status_col = list(table.columns)[5]
         try:
             table.update_cell(row_key, status_col, text)
         except Exception:
             pass
 
     @work(thread=True)
-    def _do_delete(self, row_key: RowKey, venv: VenvInfo) -> None:
+    def _do_delete(self, row_key: RowKey, artifact: Artifact) -> None:
         import asyncio
 
-        success, error = asyncio.run(delete_venv(venv, dry_run=self.dry_run))
-        self.post_message(DeleteDone(row_key, venv, success, error))
+        success, error = asyncio.run(delete_artifact(artifact, dry_run=self.dry_run))
+        self.post_message(DeleteDone(row_key, artifact, success, error))
 
     def on_delete_done(self, message: DeleteDone) -> None:
         table = self.query_one(DataTable)
         stats = self.query_one(StatsBar)
         row_key = message.row_key
-        venv = message.venv
+        artifact = message.artifact
 
         if message.success:
             if self.dry_run:
@@ -307,10 +329,10 @@ class PypurgeApp(App):
                     table.remove_row(row_key)
                 except Exception:
                     pass
-                self._venvs.pop(row_key, None)
-                stats.space_freed += venv.size_bytes
-                stats.venvs_found = max(0, stats.venvs_found - 1)
-                stats.total_size = max(0, stats.total_size - venv.size_bytes)
+                self._artifacts.pop(row_key, None)
+                stats.space_freed += artifact.size_bytes
+                stats.items_found = max(0, stats.items_found - 1)
+                stats.total_size = max(0, stats.total_size - artifact.size_bytes)
         else:
             self._update_row_status(row_key, f"Error: {message.error[:40]}")
             self._selected.discard(row_key)
@@ -318,7 +340,7 @@ class PypurgeApp(App):
         # Update selected counters
         stats.selected_count = len(self._selected)
         stats.selected_size = sum(
-            self._venvs[k].size_bytes for k in self._selected if k in self._venvs
+            self._artifacts[k].size_bytes for k in self._selected if k in self._artifacts
         )
 
         # If no more pending deletes, unlock
@@ -336,17 +358,17 @@ class PypurgeApp(App):
 
     def _apply_sort(self) -> None:
         table = self.query_one(DataTable)
-        if not self._venvs:
+        if not self._artifacts:
             return
 
         if self.sort_mode == SortMode.SIZE:
-            col_idx = 1
+            col_idx = 2
             reverse = True
         elif self.sort_mode == SortMode.DATE:
-            col_idx = 3
+            col_idx = 4
             reverse = True
         else:  # PATH
-            col_idx = 0
+            col_idx = 1
             reverse = False
 
         col_key = list(table.columns)[col_idx]
